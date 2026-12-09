@@ -1,6 +1,7 @@
 const express = require('express');
 const path = require('path');
 const helmet = require('helmet');
+const compression = require('compression');
 const cookieParser = require('cookie-parser');
 const rateLimit = require('express-rate-limit');
 
@@ -21,6 +22,12 @@ const aiRoutes = require('./routes/ai');
 initDb();
 
 const app = express();
+
+// Render (and most hosts) run behind a proxy; this makes rate limiting use the real client IP
+app.set('trust proxy', 1);
+
+// Gzip responses to reduce bandwidth and speed up page loads
+app.use(compression());
 
 // Security Headers with Helmet
 // Allow inline styles and local scripts for single-page dashboard functionality
@@ -60,8 +67,18 @@ const authLimiter = rateLimit({
   message: { error: 'Too many login attempts. Please wait 15 minutes before trying again.' }
 });
 
+// AI calls are the most expensive endpoints, so they get their own stricter limit
+const aiLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many AI requests. Please slow down.' }
+});
+
 app.use('/api/', generalLimiter);
 app.use('/api/auth/login', authLimiter);
+app.use('/api/ai', aiLimiter);
 
 // Health Check Endpoint
 app.get('/healthz', (req, res) => {
@@ -85,8 +102,13 @@ app.use('/api/activity-logs', activityRoutes);
 app.use('/api', cronRoutes);
 app.use('/api/ai', aiRoutes);
 
-// Serve Frontend Static Assets
-app.use(express.static(path.join(__dirname, '..', 'public')));
+// Serve Frontend Static Assets (cached for 1 hour in the browser)
+app.use(
+  express.static(path.join(__dirname, '..', 'public'), {
+    maxAge: '1h',
+    etag: true
+  })
+);
 
 // Fallback to index.html for SPA routing
 app.get('*', (req, res) => {
@@ -100,8 +122,13 @@ app.get('*', (req, res) => {
 app.use((err, req, res, next) => {
   console.error('[Unhandled Error]', err.stack || err);
   const status = err.status || 500;
+  // Do not leak internal error details to clients in production
+  const message =
+    status >= 500 && config.nodeEnv === 'production'
+      ? 'Internal server error'
+      : err.message || 'Internal server error';
   res.status(status).json({
-    error: err.message || 'Internal server error',
+    error: message,
     ...(config.nodeEnv === 'development' ? { stack: err.stack } : {})
   });
 });

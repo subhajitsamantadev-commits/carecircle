@@ -7,6 +7,11 @@ const DB_FILE = path.join(DATA_DIR, 'carecircle-db.json');
 
 let inMemoryDb = null;
 
+// Debounced write state (avoids rewriting the whole file on every single change)
+let writeTimer = null;
+let dirty = false;
+let writing = false;
+
 /**
  * Ensure data directory exists
  */
@@ -61,16 +66,60 @@ function getDb() {
 }
 
 /**
- * Save DB state to file
+ * Write the in-memory DB to disk without blocking the server
  */
-function saveDb(data) {
-  ensureDirectoryExists();
-  inMemoryDb = data;
+async function flushToDisk() {
+  if (writing || !dirty || !inMemoryDb) return;
+  writing = true;
+  dirty = false;
   try {
-    fs.writeFileSync(DB_FILE, JSON.stringify(inMemoryDb, null, 2), 'utf8');
+    ensureDirectoryExists();
+    await fs.promises.writeFile(DB_FILE, JSON.stringify(inMemoryDb), 'utf8');
   } catch (err) {
     console.warn('[DB] Persistent disk write warning (operating in-memory):', err.message);
+  } finally {
+    writing = false;
+    if (dirty) scheduleWrite();
   }
+}
+
+/**
+ * Schedule a single disk write shortly after the latest change
+ */
+function scheduleWrite() {
+  dirty = true;
+  if (writeTimer) return;
+  writeTimer = setTimeout(() => {
+    writeTimer = null;
+    flushToDisk();
+  }, 300);
+  writeTimer.unref();
+}
+
+/**
+ * Write any pending changes immediately (used when the process exits)
+ */
+function flushSync() {
+  if (!dirty || !inMemoryDb) return;
+  dirty = false;
+  try {
+    ensureDirectoryExists();
+    fs.writeFileSync(DB_FILE, JSON.stringify(inMemoryDb), 'utf8');
+  } catch (err) {
+    console.warn('[DB] Flush warning:', err.message);
+  }
+}
+
+process.on('exit', flushSync);
+process.on('SIGTERM', () => process.exit(0));
+process.on('SIGINT', () => process.exit(0));
+
+/**
+ * Save DB state (memory is updated immediately, disk write is debounced)
+ */
+function saveDb(data) {
+  inMemoryDb = data;
+  scheduleWrite();
   return inMemoryDb;
 }
 
@@ -83,7 +132,7 @@ function addActivityLog(action, description, performedBy = 'system', category = 
     db.activityLogs = [];
   }
   const entry = {
-    id: `act-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
+    id: `act-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     timestamp: new Date().toISOString(),
     action,
     description,
@@ -124,11 +173,15 @@ function logReminder(reminderData) {
     db.reminderLogs = [];
   }
   const entry = {
-    id: `rem-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
+    id: `rem-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     sentAt: new Date().toISOString(),
     ...reminderData
   };
   db.reminderLogs.unshift(entry);
+  // Keep the most recent 500 reminder logs so the database does not grow forever
+  if (db.reminderLogs.length > 500) {
+    db.reminderLogs = db.reminderLogs.slice(0, 500);
+  }
   saveDb(db);
   return entry;
 }
