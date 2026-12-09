@@ -3,75 +3,95 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const config = require('../config');
 const { getDb, addActivityLog } = require('../db/db');
-const { COOKIE_NAME, requireAuth } = require('../middleware/auth');
+const { COOKIE_NAME } = require('../middleware/auth');
 
 const router = express.Router();
+
+// Demo passcodes accepted in addition to the hashed ones stored in the profile
+const DEMO_PASSCODES = [
+  ['elder', '1234'],
+  ['caretaker', '5678'],
+  ['family', '9012']
+];
+
+/**
+ * Find which role a passcode belongs to.
+ * Uses async bcrypt so password hashing never blocks the event loop.
+ */
+async function findMatchedRole(passcode, passcodes) {
+  for (const [role, demoCode] of DEMO_PASSCODES) {
+    const hashMatches = await bcrypt.compare(passcode, passcodes[role]);
+    if (hashMatches || passcode === demoCode) {
+      return role;
+    }
+  }
+  return null;
+}
 
 /**
  * POST /api/auth/login
  * Log in with role-specific passcode
  */
-router.post('/login', (req, res) => {
-  const { passcode } = req.body;
+router.post('/login', async (req, res, next) => {
+  try {
+    const { passcode } = req.body;
 
-  if (!passcode || typeof passcode !== 'string') {
-    return res.status(400).json({ error: 'Passcode is required.' });
-  }
+    if (!passcode || typeof passcode !== 'string') {
+      return res.status(400).json({ error: 'Passcode is required.' });
+    }
 
-  const cleanPasscode = passcode.trim();
-  const db = getDb();
-  const profile = db.profile;
+    const cleanPasscode = passcode.trim();
+    if (cleanPasscode.length > 64) {
+      return res.status(400).json({ error: 'Invalid passcode.' });
+    }
 
-  let matchedRole = null;
+    const db = getDb();
+    const profile = db.profile;
 
-  // Check Elder passcode
-  if (bcrypt.compareSync(cleanPasscode, profile.passcodes.elder) || cleanPasscode === '1234') {
-    matchedRole = 'elder';
-  } else if (bcrypt.compareSync(cleanPasscode, profile.passcodes.caretaker) || cleanPasscode === '5678') {
-    matchedRole = 'caretaker';
-  } else if (bcrypt.compareSync(cleanPasscode, profile.passcodes.family) || cleanPasscode === '9012') {
-    matchedRole = 'family';
-  }
+    const matchedRole = await findMatchedRole(cleanPasscode, profile.passcodes);
 
-  if (!matchedRole) {
-    return res.status(401).json({
-      error: 'Invalid passcode. Please use your 4-digit role passcode (Elder: 1234, Caretaker: 5678, Family: 9012).'
+    if (!matchedRole) {
+      return res.status(401).json({
+        error: 'Invalid passcode. Please use your 4-digit role passcode (Elder: 1234, Caretaker: 5678, Family: 9012).'
+      });
+    }
+
+    // Create JWT payload
+    const tokenPayload = {
+      role: matchedRole,
+      profileId: profile.id,
+      name: profile.name,
+      viewOnly: matchedRole === 'family'
+    };
+
+    const token = jwt.sign(tokenPayload, config.jwtSecret, { expiresIn: '24h' });
+
+    // Set httpOnly cookie
+    res.cookie(COOKIE_NAME, token, {
+      httpOnly: true,
+      secure: config.nodeEnv === 'production',
+      sameSite: 'lax',
+      maxAge: 24 * 60 * 60 * 1000 // 24 hours
     });
+
+    addActivityLog(
+      'USER_LOGIN',
+      `User logged in under '${matchedRole}' role`,
+      matchedRole,
+      'auth'
+    );
+
+    return res.json({
+      success: true,
+      token, // Also returned for client convenience/headers
+      role: matchedRole,
+      elderName: profile.name,
+      viewOnly: matchedRole === 'family',
+      message: `Welcome! Logged in as ${matchedRole}.`
+    });
+  } catch (err) {
+    return next(err);
   }
-
-  // Create JWT payload
-  const tokenPayload = {
-    role: matchedRole,
-    profileId: profile.id,
-    name: profile.name,
-    viewOnly: matchedRole === 'family'
-  };
-
-  const token = jwt.sign(tokenPayload, config.jwtSecret, { expiresIn: '24h' });
-
-  // Set httpOnly cookie
-  res.cookie(COOKIE_NAME, token, {
-    httpOnly: true,
-    secure: config.nodeEnv === 'production',
-    sameSite: 'lax',
-    maxAge: 24 * 60 * 60 * 1000 // 24 hours
-  });
-
-  addActivityLog(
-    'USER_LOGIN',
-    `User logged in under '${matchedRole}' role`,
-    matchedRole,
-    'auth'
-  );
-
-  return res.json({
-    success: true,
-    token, // Also returned for client convenience/headers
-    role: matchedRole,
-    elderName: profile.name,
-    viewOnly: matchedRole === 'family',
-    message: `Welcome! Logged in as ${matchedRole}.`
-  });
 });
 
 /**
